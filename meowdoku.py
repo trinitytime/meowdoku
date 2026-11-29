@@ -11,7 +11,7 @@ from statistics import median
 
 from PIL import Image
 
-EMPTY, CAT, BLOCK = 0, 1, 2
+EMPTY, CAT, BLOCK, MARK = 0, 1, 2, 3  # BLOCK=게임이 확인한 오답(주황 X), MARK=흰색 X
 STEP = 4  # 스캔 간격(px). 순수 파이썬이라 폰에서도 빠르도록 성글게 훑는다.
 
 
@@ -84,9 +84,14 @@ def _marker(px, x0, y0, x1, y1):
            for y in range(int(y0 + (y1 - y0) * .2), int(y0 + (y1 - y0) * .8), 2)]
     dark = sum(max(p) < 70 for p in pix) / len(pix)
     white = sum(min(p) > 235 for p in pix) / len(pix)
+    # 주황 X = 게임이 "오답"이라고 알려준 칸 (252,106,46). 타일 색(B>=90)과 구분됨
+    orange = sum(p[0] > 235 and 90 < p[1] < 125 and p[2] < 75 for p in pix) / len(pix)
     if dark > 0.04:
         return CAT
-    return BLOCK if white > 0.04 else EMPTY
+    if orange > 0.04:
+        return BLOCK
+    # 흰색 X는 플레이어/매크로가 한 번 탭해 찍은 표시일 수 있어 오답일 수도 있다 -> 제약으로 쓰지 않는다
+    return MARK if white > 0.04 else EMPTY
 
 
 def _cluster(colors, thresh=30):
