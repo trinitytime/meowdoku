@@ -43,24 +43,20 @@ def _saturated(p):
     return max(p[:3]) - min(p[:3]) > 40  # 타일은 채도가 높고 배경(크림/흰색)은 낮다
 
 
-def _tile_runs(px, w, h):
-    """타일이 놓인 행 구간, 열 구간(스샷 px). 첫 타일 행부터 시작한다."""
-    ys = list(range(0, h, STEP))
-    xs = list(range(0, w, STEP))
-    row_f = [sum(_saturated(px[x, y]) for x in xs) / len(xs) > 0.4 for y in ys]
-    # 헤더 고양이 머리(낮은 구간)를 버리려고 타일 높이(≈폭의 9%) 기준으로 거른다
-    rows = [(ys[a], ys[b]) for a, b in _runs(row_f, int(0.06 * w / STEP))]
-    return ys, xs, rows
-
-
-def _header_count(px, w, board_top):
-    """상단 고양이 머리 개수 = N."""
-    y0, y1 = int(board_top - 0.055 * w), int(board_top - 0.03 * w)
-    flags = []
-    for x in range(0, w, 2):
-        flags.append(any(max(abs(c - 255) for c in px[x, y][:3]) > 40
-                         for y in range(y0, y1, 2)))
-    return len(_runs(flags, int(0.015 * w / 2)))
+def _tiles(flags, coords):
+    """True 구간 중 '길이가 비슷한 구간이 가장 길게 이어진 묶음' = 타일 행/열.
+    헤더 고양이, 광고 같은 단독 구간은 길이가 달라 자연히 빠진다."""
+    runs = [(coords[a], coords[b]) for a, b in _runs(flags, 1)]
+    best = []
+    for i, (s0, e0) in enumerate(runs):
+        chain = [runs[i]]
+        for r in runs[i + 1:]:
+            if abs((r[1] - r[0]) - (e0 - s0)) > 0.25 * (e0 - s0):
+                break
+            chain.append(r)
+        if len(chain) > len(best):
+            best = chain
+    return best
 
 
 def _patch(px, cx, cy, r=2):
@@ -77,15 +73,20 @@ def _bg_color(px, x0, y0, x1, y1):
     return tuple(median(p[i] for p in pix) for i in range(3))
 
 
-def _marker(px, x0, y0, x1, y1):
+ORANGE_X = (252, 106, 46)
+
+
+def _marker(px, x0, y0, x1, y1, bg):
     """타일 중앙부에서 고양이(검정+흰색)/엑스(흰색)/없음 판별."""
     pix = [px[x, y][:3]
            for x in range(int(x0 + (x1 - x0) * .2), int(x0 + (x1 - x0) * .8), 2)
            for y in range(int(y0 + (y1 - y0) * .2), int(y0 + (y1 - y0) * .8), 2)]
     dark = sum(max(p) < 70 for p in pix) / len(pix)
     white = sum(min(p) > 235 for p in pix) / len(pix)
-    # 주황 X = 게임이 "오답"이라고 알려준 칸 (252,106,46). 타일 색(B>=90)과 구분됨
-    orange = sum(p[0] > 235 and 90 < p[1] < 125 and p[2] < 75 for p in pix) / len(pix)
+    # 주황 X = 게임이 "오답"이라고 알려준 칸. 타일 색이 주황 X와 비슷하면(빨강-주황 타일)
+    # 색으로 구분이 안 되므로 판별하지 않는다. shortcut: 그 타일 위의 주황 X는 못 본다
+    far = sum((a - b) ** 2 for a, b in zip(bg, ORANGE_X)) > 40 ** 2
+    orange = far and sum(p[0] > 235 and 90 < p[1] < 125 and p[2] < 75 for p in pix) / len(pix)
     if dark > 0.04:
         return CAT
     if orange > 0.04:
@@ -114,30 +115,29 @@ def read_grid(path):
     w, h = img.size
     px = img.load()
 
-    ys, xs, rows = _tile_runs(px, w, h)
-    if not rows:
+    # 헤더는 보지 않고 그리드에서 직접 칸 수를 센다 (행/열 모두 같아야 함)
+    ys, xs = list(range(0, h, STEP)), list(range(0, w, STEP))
+    rows = _tiles([sum(_saturated(px[x, y]) for x in xs) / len(xs) > 0.1 for y in ys], ys)
+    if len(rows) < 3:
         raise ValueError("그리드를 찾지 못함")
-    n = _header_count(px, w, rows[0][0])
-    rows = rows[:n]
-    if len(rows) != n:
-        raise ValueError(f"헤더는 {n}칸인데 타일 행은 {len(rows)}개")
-
     top, bottom = rows[0][0], rows[-1][1]
-    col_f = [sum(_saturated(px[x, y]) for y in range(top, bottom, STEP))
-             / ((bottom - top) / STEP) > 0.4 for x in xs]
-    cols = [(xs[a], xs[b]) for a, b in _runs(col_f, 3)]
+    ny = max(1, (bottom - top) // STEP)
+    cols = _tiles([sum(_saturated(px[x, y]) for y in range(top, bottom, STEP)) / ny > 0.1
+                   for x in xs], xs)
+    n = len(rows)
     if len(cols) != n:
-        raise ValueError(f"헤더는 {n}칸인데 타일 열은 {len(cols)}개")
+        raise ValueError(f"타일 행 {n}개, 열 {len(cols)}개")
 
     bgs, state = [], []
     for (ya, yb) in rows:
         state.append([])
         for (xa, xb) in cols:
-            bgs.append(_bg_color(px, xa, ya, xb, yb))
-            state[-1].append(_marker(px, xa, ya, xb, yb))
+            bg = _bg_color(px, xa, ya, xb, yb)
+            bgs.append(bg)
+            state[-1].append(_marker(px, xa, ya, xb, yb, bg))
     ids, k = _cluster(bgs)
     if k != n:
-        raise ValueError(f"색 영역이 {k}개 (기대 {n})")
+        raise ValueError(f"색 영역이 {k}개 (타일은 {n}x{n})")
     region = [ids[r * n:(r + 1) * n] for r in range(n)]
     return Grid(n, region, state,
                 [(a + b) // 2 for a, b in cols], [(a + b) // 2 for a, b in rows])
